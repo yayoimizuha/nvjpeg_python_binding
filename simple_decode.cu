@@ -5,7 +5,8 @@
 #include <algorithm>
 #include <thrust/transform.h>
 #include <thrust/execution_policy.h>
-#include <thrust/device_vector.h>
+#include <thrust/async/transform.h>
+#include <thrust/event.h>
 #include <pybind11/pybind11.h>
 #include <cuda_runtime.h>
 #include <pybind11/stl.h>
@@ -13,15 +14,19 @@
 using namespace std;
 namespace fs = filesystem;
 string source_dir = R"(D:\helloproject-ai-data\blog_images)";
-#define CHECK_CUDA(call) {cudaError_t _e = (call); if (_e != cudaSuccess){throw runtime_error("CUDA Runtime error at "s+__FILE__+":"s+to_string(__LINE__)+" as #"s+to_string(static_cast<int>(_e)));}}
-#define CHECK_NVJPEG(call) {nvjpegStatus_t _e = (call);if (_e != NVJPEG_STATUS_SUCCESS){throw runtime_error("NVJPEG error at "s+__FILE__+":"s+to_string(__LINE__)+" as #"s+to_string(static_cast<int>(_e)));}}
-#define CHECK_NPP(call) {NppStatus _e = (call);if (_e != NppStatus::NPP_SUCCESS){throw runtime_error("NPP error at "s+__FILE__+":"s+to_string(__LINE__)+" as #"s+to_string(static_cast<int>(_e)));}};
+#define CHECK_CUDA(call) {cudaError_t _e = (call); if (_e != cudaSuccess){nvInit=false;throw runtime_error("CUDA Runtime error at "s+__FILE__+":"s+to_string(__LINE__)+" as #"s+to_string(static_cast<int>(_e)));}}
+#define CHECK_NVJPEG(call) {nvjpegStatus_t _e = (call);if (_e != NVJPEG_STATUS_SUCCESS){nvInit=false;throw runtime_error("NVJPEG error at "s+__FILE__+":"s+to_string(__LINE__)+" as #"s+to_string(static_cast<int>(_e)));}}
+#define CHECK_NPP(call) {NppStatus _e = (call);if (_e != NppStatus::NPP_SUCCESS){nvInit=false;throw runtime_error("NPP error at "s+__FILE__+":"s+to_string(__LINE__)+" as #"s+to_string(static_cast<int>(_e)));}};
 
 bool nvInit = false;
-cudaStream_t stream = nullptr;
+//cudaStream_t stream = nullptr;
 nvjpegJpegState_t state = nullptr;
 nvjpegHandle_t handle = nullptr;
-
+void reset_param(){
+//    cudaStreamDestroy(stream);
+    nvjpegJpegStateDestroy(state);
+    nvjpegH
+}
 struct none_char_to_float {
     __host__ __device__ float operator()(unsigned char x) const {
         return static_cast<float>(x) / 255.0f;
@@ -48,13 +53,14 @@ struct imagenet_b_char_to_float {
 
 static_assert(sizeof(size_t) >= sizeof(float *), "cannot cast pointer.");
 
-pair<size_t, pair<double, pair<int, int>>> decode_image(const vector<unsigned char> &file_data) {
+pair<size_t, pair<double, pair<int, int>>> decode_image(const vector<unsigned char> &file_data, size_t stream) {
     if (!nvInit) {
         CHECK_NVJPEG(nvjpegCreate(nvjpegBackend_t::NVJPEG_BACKEND_GPU_HYBRID, nullptr, &handle))
         CHECK_NVJPEG(nvjpegJpegStateCreate(handle, &state))
-        CHECK_CUDA(cudaStreamCreate(&stream))
+//        CHECK_CUDA(cudaStreamCreate(&stream))
         nvInit = true;
     }
+    auto cudaStream = reinterpret_cast<cudaStream_t>(stream);
     int n_components;
     int widths[NVJPEG_MAX_COMPONENT], heights[NVJPEG_MAX_COMPONENT];
     nvjpegChromaSubsampling_t subsampling_t;
@@ -64,12 +70,14 @@ pair<size_t, pair<double, pair<int, int>>> decode_image(const vector<unsigned ch
     nvjpegImage_t image;
     for (int c = 0; c < NVJPEG_MAX_COMPONENT; c++) {
         image.pitch[c] = widths[0];
-        cudaMalloc((void **) &image.channel[c], widths[0] * heights[0]);
+        cudaMallocAsync((void **) &image.channel[c], widths[0] * heights[0], cudaStream);
     }
+    cudaStreamSynchronize(cudaStream);
 
     CHECK_NVJPEG(
             nvjpegDecode(handle, state, reinterpret_cast<const unsigned char *>(file_data.data()), file_data.size(),
-                         nvjpegOutputFormat_t::NVJPEG_OUTPUT_RGB, &image, stream))
+                         nvjpegOutputFormat_t::NVJPEG_OUTPUT_RGB, &image, cudaStream))
+    cudaStreamSynchronize(cudaStream);
 
 //    thrust::device_vector<float> dest_gpu(3 * widths[0] * heights[0]);
     float *dest_gpu;
@@ -78,6 +86,9 @@ pair<size_t, pair<double, pair<int, int>>> decode_image(const vector<unsigned ch
         thrust::transform(thrust::device, image.channel[i], image.channel[i] + widths[0] * heights[0],
                           dest_gpu + widths[0] * heights[0] * i, none_char_to_float());
     }
+
+
+
 
     for (auto &i: image.channel) {
         CHECK_CUDA(cudaFree(i))
